@@ -21,14 +21,56 @@ export default function WhisperSTT({ onModelLoad, onTranscription, onError }) {
   async function loadModel() {
     if (!transcriberRef.current) {
       try {
-        console.log("⏳ Loading Whisper-tiny model (CPU mode)...");
+        console.log("⏳ Loading Whisper-tiny model (optimized for browser)...");
         setIsLoading(true);
-        transcriberRef.current = await pipeline(
-          "automatic-speech-recognition",
-          "Xenova/whisper-tiny", // multilingual
-          { device: "cpu" }
-        );
-        console.log("✅ Whisper-tiny model loaded!");
+        
+        // Try to load with fallback configurations - using base model for better accuracy
+        let model;
+        try {
+          // First try whisper-base for better accuracy than tiny
+          console.log("⏳ Attempting to load Whisper-base model for better accuracy...");
+          model = await pipeline(
+            "automatic-speech-recognition",
+            "Xenova/whisper-base",
+            {
+              dtype: {
+                encoder_model: 'fp16',
+                decoder_model_merged: 'q4',
+              },
+              device: 'webgpu',
+            }
+          );
+          console.log("✅ Whisper-base model loaded successfully!");
+        } catch (webgpuError) {
+          console.warn('Whisper-base WebGPU failed, trying WASM:', webgpuError);
+          try {
+            // Fallback to WASM with base model
+            model = await pipeline(
+              "automatic-speech-recognition",
+              "Xenova/whisper-base",
+              {
+                dtype: 'fp32',
+                device: 'wasm',
+              }
+            );
+            console.log("✅ Whisper-base WASM model loaded successfully!");
+          } catch (baseError) {
+            console.warn('Whisper-base failed, falling back to tiny model:', baseError);
+            // Final fallback to tiny model
+            model = await pipeline(
+              "automatic-speech-recognition",
+              "Xenova/whisper-tiny",
+              {
+                dtype: 'fp32',
+                device: 'wasm',
+              }
+            );
+            console.log("✅ Whisper-tiny fallback model loaded successfully!");
+          }
+        }
+        
+        transcriberRef.current = model;
+        console.log("✅ Whisper-tiny model loaded successfully!");
         setIsLoading(false);
         
         // Don't call onModelLoad here - let the useEffect handle it
@@ -50,90 +92,200 @@ export default function WhisperSTT({ onModelLoad, onTranscription, onError }) {
       await loadModel();
       // After model is loaded, expose it to parent
       if (transcriberRef.current && onModelLoad) {
-        // Create a wrapper function that properly handles the transcription
-        const modelWithTranscribe = async (audioData) => {
-          // Comprehensive validation to prevent any errors during React's lifecycle
-          try {
-            // Check if audioData is valid
-            if (!audioData) {
-              console.warn('Whisper model called with null/undefined audio data, returning empty result');
+        console.log('✅ Whisper model loaded, creating wrapper...');
+        
+        // Create a proper wrapper object with transcribe method
+        const whisperWrapper = {
+          // Direct transcribe method that the chatbot expects
+          transcribe: async (audioData) => {
+            try {
+              if (!transcriberRef.current) {
+                throw new Error('Whisper model not loaded');
+              }
+              
+              console.log('🎤 Starting Whisper transcription with optimized parameters:', {
+                length: audioData.length,
+                sampleRate: 16000,
+                duration: audioData.length / 16000,
+                type: audioData.constructor.name
+              });
+              
+              // Validate audio data
+              if (!audioData || audioData.length === 0) {
+                throw new Error('No audio data provided');
+              }
+              
+              if (audioData.length < 1600) { // Less than 0.1 seconds at 16kHz
+                throw new Error('Audio too short for transcription');
+              }
+              
+              // Ensure audio data is properly formatted
+              const processedAudio = new Float32Array(audioData);
+              
+              // Advanced normalization for optimal Whisper performance
+              const rms = Math.sqrt(processedAudio.reduce((sum, val) => sum + val * val, 0) / processedAudio.length);
+              if (rms > 0) {
+                // Target RMS level that works best with Whisper
+                const targetRMS = 0.1;
+                const rmsNormalizationFactor = targetRMS / rms;
+                
+                // Apply normalization with soft limiting
+                for (let i = 0; i < processedAudio.length; i++) {
+                  processedAudio[i] *= rmsNormalizationFactor;
+                  // Soft clipping to preserve audio quality
+                  if (processedAudio[i] > 0.95) {
+                    processedAudio[i] = 0.95;
+                  } else if (processedAudio[i] < -0.95) {
+                    processedAudio[i] = -0.95;
+                  }
+                }
+              }
+              
+              // Simplified transcription parameters for maximum accuracy
+              const result = await transcriberRef.current(processedAudio, {
+                language: 'english',
+                task: 'transcribe',
+                return_timestamps: false,
+                // Core parameters for accuracy - removed complex settings that reduce accuracy
+                temperature: 0.0, // Deterministic for consistency
+                best_of: 1, // Single best result
+                beam_size: 1, // Fast processing
+                condition_on_previous_text: false, // Prevent hallucination
+                compression_ratio_threshold: 2.4,
+                logprob_threshold: -1.0,
+                no_speech_threshold: 0.6
+              });
+              
+              console.log('✅ Whisper transcription result:', result);
+              
+              const text = result?.text || result || '';
+              const cleanedText = text.trim();
+              
+              // Enhanced post-processing for better text quality
+              let finalText = cleanedText;
+              
+              // Remove common Whisper artifacts and hallucinations
+              finalText = finalText
+                .replace(/\[BLANK_AUDIO\]/g, '') // Remove blank audio markers
+                .replace(/\(.*?\)/g, '') // Remove parenthetical content (often hallucinations)
+                .replace(/\[.*?\]/g, '') // Remove bracketed content
+                .replace(/\s+/g, ' ') // Normalize whitespace
+                .replace(/\.{2,}/g, '.') // Replace multiple dots with single dot
+                .replace(/,{2,}/g, ',') // Replace multiple commas with single comma
+                .replace(/\?{2,}/g, '?') // Replace multiple question marks
+                .replace(/!{2,}/g, '!') // Replace multiple exclamation marks
+                .replace(/^[.,!?]+\s*/, '') // Remove leading punctuation
+                .trim();
+              
+              // Filter out common hallucinations and repetitive patterns
+              const hallucinations = [
+                'thank you for watching',
+                'thanks for watching',
+                'subscribe',
+                'like and subscribe',
+                'please subscribe',
+                'don\'t forget to subscribe',
+                'hit the bell',
+                'notification bell',
+                'see you next time',
+                'see you in the next video',
+                'bye bye',
+                'goodbye',
+                'music',
+                'applause',
+                'laughter',
+                'silence',
+                'inaudible',
+                'unintelligible'
+              ];
+              
+              // Remove hallucinations (case insensitive)
+              for (const hallucination of hallucinations) {
+                const regex = new RegExp(hallucination, 'gi');
+                finalText = finalText.replace(regex, '');
+              }
+              
+              // Remove repetitive patterns (words repeated more than 3 times)
+              finalText = finalText.replace(/\b(\w+)(\s+\1){3,}\b/gi, '$1');
+              
+              // Capitalize first letter and fix basic punctuation
+              if (finalText.length > 0) {
+                finalText = finalText.charAt(0).toUpperCase() + finalText.slice(1);
+                
+                // Add period if no ending punctuation
+                if (!/[.!?]$/.test(finalText)) {
+                  finalText += '.';
+                }
+              }
+              
+              // Final quality check - reject if too short or likely hallucination
+              if (finalText.length < 3 || 
+                  finalText.toLowerCase().includes('you') && finalText.length < 10) {
+                console.warn('⚠️ Transcription appears to be hallucination or too short, rejecting');
+                finalText = '';
+              }
+              
+              console.log('🎯 Final processed transcription:', finalText);
+              return { text: finalText };
+            } catch (error) {
+              console.error('❌ Whisper transcribe error:', error);
               return { text: '' };
             }
-            
-            // Check if audioData is the correct type
-            if (typeof audioData !== 'object') {
-              console.warn('Whisper model called with non-object audio data:', typeof audioData, 'returning empty result');
+          },
+          
+          // Also support direct function call (for compatibility)
+          call: async (audioData, options = {}) => {
+            try {
+              console.log('🎤 Whisper direct call with options:', options);
+              
+              if (!audioData) {
+                console.warn('⚠️ Whisper call: No audio data provided');
+                return { text: '' };
+              }
+              
+              if (!(audioData instanceof Float32Array) && !Array.isArray(audioData)) {
+                console.warn('⚠️ Whisper call: Invalid audio data type:', audioData?.constructor?.name);
+                return { text: '' };
+              }
+              
+              if (audioData.length === 0) {
+                console.warn('⚠️ Whisper call: Empty audio data');
+                return { text: '' };
+              }
+
+              // Use the raw model with options
+              const result = await transcriberRef.current(audioData, {
+                task: 'transcribe',
+                language: 'en',
+                sampling_rate: options.sampling_rate || 16000,
+                ...options
+              });
+              
+              console.log('✅ Whisper direct call result:', result);
+              return result;
+            } catch (error) {
+              console.error('❌ Whisper direct call error:', error);
               return { text: '' };
             }
-            
-            // Check if audioData has length property
-            if (!audioData.hasOwnProperty('length')) {
-              console.warn('Whisper model called with audio data without length property, returning empty result');
-              return { text: '' };
-            }
-            
-            // Check if audioData has valid length
-            if (audioData.length === 0) {
-              console.warn('Whisper model called with empty audio data, returning empty result');
-              return { text: '' };
-            }
-            
-            // Check if it's a Float32Array or regular array
-            if (!(audioData instanceof Float32Array) && !Array.isArray(audioData)) {
-              console.warn('Whisper model called with invalid audio data type:', audioData.constructor.name, 'returning empty result');
-              return { text: '' };
-            }
-            
-            console.log('Whisper model called with valid audio data, proceeding with transcription');
-            return await transcribeAudio(audioData);
-          } catch (error) {
-            console.error("Model wrapper error:", error);
-            // Return safe default instead of throwing
-            return { text: '' };
-          }
+          },
+          
+          // Expose the raw model for advanced usage
+          model: transcriberRef.current,
+          
+          // Model info
+          isLoaded: true,
+          modelName: 'Xenova/whisper-tiny'
         };
         
-        // Add the transcribe method for direct access
-        modelWithTranscribe.transcribe = async (audioData) => {
-          // Same comprehensive validation for the transcribe method
-          try {
-            if (!audioData) {
-              console.warn('Whisper transcribe called with null/undefined audio data, returning empty result');
-              return '';
-            }
-            
-            if (typeof audioData !== 'object') {
-              console.warn('Whisper transcribe called with non-object audio data:', typeof audioData, 'returning empty result');
-              return '';
-            }
-            
-            if (!audioData.hasOwnProperty('length')) {
-              console.warn('Whisper transcribe called with audio data without length property, returning empty result');
-              return '';
-            }
-            
-            if (audioData.length === 0) {
-              console.warn('Whisper transcribe called with empty audio data, returning empty result');
-              return '';
-            }
-            
-            if (!(audioData instanceof Float32Array) && !Array.isArray(audioData)) {
-              console.warn('Whisper transcribe called with invalid audio data type:', audioData.constructor.name, 'returning empty result');
-              return '';
-            }
-            
-            console.log('Whisper transcribe called with valid audio data, proceeding with transcription');
-            const result = await transcribeAudio(audioData);
-            return result?.text || result || '';
-          } catch (error) {
-            console.error("Transcribe method error:", error);
-            // Return safe default instead of throwing
-            return '';
-          }
-        };
+        console.log('🚀 Passing Whisper wrapper to parent:', {
+          hasTranscribe: typeof whisperWrapper.transcribe === 'function',
+          hasCall: typeof whisperWrapper.call === 'function',
+          hasModel: !!whisperWrapper.model,
+          methods: Object.keys(whisperWrapper)
+        });
         
         // Pass the wrapper to the parent
-        onModelLoad(modelWithTranscribe);
+        onModelLoad(whisperWrapper);
       }
     };
     
@@ -182,7 +334,13 @@ export default function WhisperSTT({ onModelLoad, onTranscription, onError }) {
       });
 
       // Add timeout to prevent hanging
-      const transcriptionPromise = transcriberRef.current(audioData);
+      const transcriptionPromise = transcriberRef.current(audioData, {
+        task: 'transcribe',
+        language: 'en',
+        sampling_rate: 16000,
+        return_timestamps: false
+        // Removed advanced parameters that cause ONNX runtime issues
+      });
       const timeoutPromise = new Promise((_, reject) => 
         setTimeout(() => reject(new Error('Transcription timeout after 30 seconds')), 30000)
       );
@@ -223,6 +381,25 @@ export default function WhisperSTT({ onModelLoad, onTranscription, onError }) {
         modelLoaded: !!transcriberRef.current
       });
       
+      // Handle specific ONNX runtime errors
+      if (error.message.includes('OrtRun') || error.message.includes('ONNX')) {
+        console.error("🔧 ONNX Runtime Error detected. This may be due to:");
+        console.error("   - Audio data format incompatibility");
+        console.error("   - Memory constraints in browser");
+        console.error("   - Model configuration issues");
+        
+        // Try to reload the model for next attempt
+        transcriberRef.current = null;
+        setIsLoading(false);
+        
+        // Return empty result instead of throwing to prevent app crash
+        const fallbackResult = { text: "" };
+        if (onTranscription) {
+          onTranscription("");
+        }
+        return fallbackResult;
+      }
+      
       if (onError) {
         onError(error);
       }
@@ -230,19 +407,49 @@ export default function WhisperSTT({ onModelLoad, onTranscription, onError }) {
     }
   }
 
-  // 🎙 Start recording
+  // 🎙 Start recording with optimized audio constraints
   async function startRecording() {
     await loadModel();
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mediaRecorder = new MediaRecorder(stream);
+    
+    // Simplified audio constraints for maximum quality
+    const audioConstraints = {
+      audio: {
+        sampleRate: 16000, // Exact sample rate for Whisper
+        channelCount: 1, // Mono
+        echoCancellation: false, // Let Whisper handle this
+        noiseSuppression: false, // Let Whisper handle this
+        autoGainControl: false, // Let Whisper handle this
+        volume: 1.0
+      }
+    };
+    
+    console.log('🎤 Requesting audio with optimized constraints:', audioConstraints);
+    const stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+    
+    // Use simple recording options
+    const options = {
+      mimeType: 'audio/webm;codecs=opus'
+    };
+    
+    // Fallback to default if the preferred format isn't supported
+    let mediaRecorder;
+    try {
+      mediaRecorder = new MediaRecorder(stream, options);
+    } catch (e) {
+      console.warn('Preferred recording options not supported, using defaults:', e);
+      mediaRecorder = new MediaRecorder(stream);
+    }
+    
     mediaRecorderRef.current = mediaRecorder;
     audioChunksRef.current = [];
 
     mediaRecorder.ondataavailable = (e) => audioChunksRef.current.push(e.data);
     mediaRecorder.onstop = handleRecordingStop;
-    mediaRecorder.start();
+    
+    // Record in smaller chunks for better processing
+    mediaRecorder.start(100); // 100ms chunks
     setIsRecording(true);
-    console.log("🎙 Recording started...");
+    console.log("🎙 High-quality recording started with optimized settings...");
   }
 
   // ⏹ Stop recording

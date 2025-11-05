@@ -5,6 +5,54 @@ import { KokoroTTS } from "kokoro-js";
 import WhisperSTT from "./WhisperSTT";
 import "./chatbot.css";
 
+// Simplified audio preprocessing for maximum accuracy
+function preprocessAudioForWhisper(audioData) {
+  console.log('Starting simplified audio preprocessing for Whisper...');
+  
+  // Convert to Float32Array if needed
+  let processedData = audioData instanceof Float32Array ? audioData : new Float32Array(audioData);
+  
+  // 1. Basic normalization - the most important step
+  let maxAmplitude = 0;
+  for (let i = 0; i < processedData.length; i++) {
+    const absValue = Math.abs(processedData[i]);
+    if (absValue > maxAmplitude) {
+      maxAmplitude = absValue;
+    }
+  }
+  
+  if (maxAmplitude > 0) {
+    const normalizationFactor = 0.8 / maxAmplitude; // Leave some headroom
+    for (let i = 0; i < processedData.length; i++) {
+      processedData[i] *= normalizationFactor;
+    }
+  }
+  
+  // 2. Simple noise reduction - just remove very quiet sections
+  const noiseThreshold = 0.01;
+  for (let i = 0; i < processedData.length; i++) {
+    if (Math.abs(processedData[i]) < noiseThreshold) {
+      processedData[i] *= 0.5; // Reduce by half instead of removing completely
+    }
+  }
+  
+  // 3. Ensure valid range for ONNX
+  for (let i = 0; i < processedData.length; i++) {
+    processedData[i] = Math.max(-1.0, Math.min(1.0, processedData[i]));
+    if (!isFinite(processedData[i])) {
+      processedData[i] = 0.0;
+    }
+  }
+  
+  console.log('Audio preprocessing complete:', {
+    processedLength: processedData.length,
+    maxAmplitude: maxAmplitude,
+    normalizedMax: Math.max(...processedData.map(Math.abs))
+  });
+  
+  return processedData;
+}
+
 export default function Chatbot() {
   const [messages, setMessages] = useState([
     { type: 'bot', content: 'Hello! I\'m your AI assistant with voice capabilities. I can chat, listen to your voice, and speak back to you. How can I help you today?' }
@@ -16,7 +64,6 @@ export default function Chatbot() {
   const [isListening, setIsListening] = useState(false);
   const [speechText, setSpeechText] = useState('');
   const [whisperModel, setWhisperModel] = useState(null);
-  const [useWhisper, setUseWhisper] = useState(false);
   const currentAudioRef = useRef(null); // Track current audio for stopping
   
   // Model states
@@ -27,20 +74,15 @@ export default function Chatbot() {
     kokoro: true,
     whisper: true
   });
-  const [speechSupported, setSpeechSupported] = useState(false);
   
   const navigate = useNavigate();
   const messagesEndRef = useRef(null);
-  const recognitionRef = useRef(null);
+  const whisperRecorderRef = useRef(null); // MediaRecorder for Whisper
 
   // Initialize AI models
   useEffect(() => {
     const loadModels = async () => {
-      // Show initial loading notification
-      setMessages(prev => [...prev, { 
-        type: 'system', 
-        content: '🔄 Loading AI models... This may take a moment. If models fail to load, I\'ll switch to offline mode with full functionality.' 
-      }]);
+      // Load models silently without notifications
 
       // Load Phi-3 model (shared engine) with retry
       const loadPhiModel = async (retries = 3) => {
@@ -53,10 +95,6 @@ export default function Chatbot() {
             setPhiModel(engine);
             setModelsLoading(prev => ({ ...prev, phi: false }));
             console.log(`Phi-3 engine ready`);
-            setMessages(prev => [...prev, { 
-              type: 'system', 
-              content: `✅ Phi-3 model loaded successfully! Full AI capabilities are now available.` 
-            }]);
             return;
           } catch (error) {
             console.error(`Phi-3 engine initialization attempt ${attempt} failed:`, error);
@@ -111,66 +149,21 @@ export default function Chatbot() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // Initialize speech recognition
-  useEffect(() => {
-    if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
-      setSpeechSupported(true);
-      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-      const recognition = new SpeechRecognition();
-      
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-      
-      recognition.onstart = () => {
-        setIsListening(true);
-        setIsRecording(true);
-      };
-      
-      recognition.onresult = (event) => {
-        let interimTranscript = '';
-        let finalTranscript = '';
-        
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const transcript = event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            finalTranscript += transcript;
-          } else {
-            interimTranscript += transcript;
-          }
-        }
-        
-        setSpeechText(finalTranscript || interimTranscript);
-        
-        if (finalTranscript) {
-          setInput(finalTranscript);
-          setSpeechText('');
-        }
-      };
-      
-      recognition.onerror = (event) => {
-        console.error('Speech recognition error:', event.error);
-        setIsListening(false);
-        setIsRecording(false);
-        setSpeechText('');
-      };
-      
-      recognition.onend = () => {
-        setIsListening(false);
-        setIsRecording(false);
-        setSpeechText('');
-      };
-      
-      recognitionRef.current = recognition;
-      window.speechRecognition = recognition;
-      setModelsLoading(prev => ({ ...prev, whisper: false }));
+  // Helper function to add bot message and auto-speak it
+  const addBotMessage = (content) => {
+    const botReply = { type: 'bot', content };
+    setMessages(prev => [...prev, botReply]);
+    
+    // Auto-speak the response if Kokoro TTS is available
+    if (kokoroModel) {
+      setTimeout(() => handleSpeak(content), 500);
     }
-    else {
-      // No browser STT; stop loading indicator and mark fallback
-      setSpeechSupported(false);
-      setModelsLoading(prev => ({ ...prev, whisper: false }));
-    }
-  }, []);
+    
+    return botReply;
+  };
+
+  // Whisper model will be loaded via WhisperSTT component
+  // No browser STT initialization needed
 
   const handleSend = async () => {
     if (!input.trim()) return;
@@ -181,31 +174,35 @@ export default function Chatbot() {
     const userInput = input.toLowerCase();
     setInput("");
 
-    // Navigation commands
-    if (userInput.includes("home")) {
+    // Navigation intent detection: robust verbs + pages, avoid collisions with summarization
+    const lowerInput = userInput.toLowerCase();
+    const navVerbs = ["go to","navigate to","open","show","show me","take me","bring me","go"];
+    const summaryVerbs = ["summarize","summary","tell me about","details about","explain","describe"];
+    const hasNavVerb = navVerbs.some(v => lowerInput.includes(v));
+    const hasSummaryVerb = summaryVerbs.some(v => lowerInput.includes(v));
+    const pages = ["home","main","phi","whisper","kokoro","about"];
+    const targetPage = pages.find(p => lowerInput.includes(p));
+
+    // Only navigate when a navigation verb is present and no summarization intent is detected
+    if (((hasNavVerb && !hasSummaryVerb) && (targetPage === "home" || targetPage === "main")) || lowerInput.match(/^(home|main)$/i)) {
       navigate("/");
-      const botReply = { type: 'bot', content: "Navigating to Home Page 🏠" };
-      setMessages(prev => [...prev, botReply]);
+      addBotMessage("Navigating to Home Page 🏠");
       return;
-    } else if (userInput.includes("phi")) {
+    } else if (((hasNavVerb && !hasSummaryVerb) && targetPage === "phi") || lowerInput.match(/^phi$/i)) {
       navigate("/phi");
-      const botReply = { type: 'bot', content: "Opening Phi Chat 🤖" };
-      setMessages(prev => [...prev, botReply]);
+      addBotMessage("Opening Phi Chat 🤖");
       return;
-    } else if (userInput.includes("whisper")) {
+    } else if (((hasNavVerb && !hasSummaryVerb) && targetPage === "whisper") || lowerInput.match(/^whisper$/i)) {
       navigate("/whisper");
-      const botReply = { type: 'bot', content: "Opening Whisper (Speech to Text) 🎤" };
-      setMessages(prev => [...prev, botReply]);
+      addBotMessage("Opening Whisper (Speech to Text) 🎤");
       return;
-    } else if (userInput.includes("kokoro")) {
+    } else if (((hasNavVerb && !hasSummaryVerb) && targetPage === "kokoro") || lowerInput.match(/^kokoro$/i)) {
       navigate("/kokoro");
-      const botReply = { type: 'bot', content: "Opening Kokoro TTS 🗣️" };
-      setMessages(prev => [...prev, botReply]);
+      addBotMessage("Opening Kokoro TTS 🗣️");
       return;
-    } else if (userInput.includes("about")) {
+    } else if (((hasNavVerb && !hasSummaryVerb) && targetPage === "about") || lowerInput.match(/^about$/i)) {
       navigate("/about");
-      const botReply = { type: 'bot', content: "Taking you to About Page ℹ️" };
-      setMessages(prev => [...prev, botReply]);
+      addBotMessage("Taking you to About Page ℹ️");
       return;
     }
 
@@ -299,46 +296,39 @@ export default function Chatbot() {
           max_tokens: 150
         });
         
-        botReply = {
-          type: 'bot',
-          content: reply.choices[0].message.content
-        };
-      }
-      
-      setMessages(prev => [...prev, botReply]);
-      
-      // Auto-speak the response if TTS is available
-      if (kokoroModel) {
-        setTimeout(() => handleSpeak(botReply.content), 500);
+        addBotMessage(reply.choices[0].message.content);
       }
     } catch (error) {
       console.error("Error generating response:", error);
-      const errorReply = {
-        type: 'bot',
-        content: "I encountered an error while processing your request. Please try again or use voice commands for navigation."
-      };
-      setMessages(prev => [...prev, errorReply]);
+      addBotMessage("I encountered an error while processing your request. Please try again or use voice commands for navigation.");
     }
   };
 
   const startVoiceInput = async () => {
-    console.log('Starting voice input - useWhisper:', useWhisper, 'whisperModel:', !!whisperModel);
+    console.log('Starting voice input - whisperModel:', !!whisperModel);
     
-    if (useWhisper && whisperModel) {
+    if (whisperModel) {
       // Use Whisper for voice input
       try {
         console.log('Using Whisper for voice input');
         setIsListening(true);
         setIsRecording(true);
         
-        // Start recording with Whisper
+        // Start recording with improved audio constraints
         const stream = await navigator.mediaDevices.getUserMedia({ 
           audio: { 
-            sampleRate: 16000,
+            sampleRate: { ideal: 16000, min: 8000, max: 48000 },
             channelCount: 1,
             echoCancellation: true,
-            noiseSuppression: true
+            noiseSuppression: true,
+            autoGainControl: true,
+            volume: 1.0
           } 
+        });
+        
+        console.log('Audio stream obtained:', {
+          tracks: stream.getAudioTracks().length,
+          settings: stream.getAudioTracks()[0]?.getSettings()
         });
         
         // Check MediaRecorder support and find compatible MIME type
@@ -359,8 +349,10 @@ export default function Chatbot() {
             throw new Error('No supported audio MIME type found for MediaRecorder');
           }
           
-          console.log('Using alternative MIME type:', mimeType);
+          console.log('Using fallback MIME type:', mimeType);
         }
+        
+        console.log('Using MIME type:', mimeType);
         
         const mediaRecorder = new MediaRecorder(stream, { mimeType });
         const audioChunks = [];
@@ -407,15 +399,24 @@ export default function Chatbot() {
                 whisperModelLoaded: !!whisperModel
               });
 
-              // Convert blob to Float32Array for Whisper
+              // Convert blob to Float32Array for Whisper with improved processing
               const arrayBuffer = await audioBlob.arrayBuffer();
               console.log("📊 Audio buffer details:", {
                 byteLength: arrayBuffer.byteLength,
                 sizeInKB: (arrayBuffer.byteLength / 1024).toFixed(2)
               });
 
-              const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-              const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+              const audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                sampleRate: 16000 // Prefer 16kHz for Whisper
+              });
+              
+              let audioBuffer;
+              try {
+                audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+              } catch (decodeError) {
+                console.error('Audio decode error:', decodeError);
+                throw new Error('Failed to decode audio data');
+              }
               
               console.log("🔊 Decoded audio buffer:", {
                 sampleRate: audioBuffer.sampleRate,
@@ -424,25 +425,85 @@ export default function Chatbot() {
                 length: audioBuffer.length
               });
 
+              // Validate audio duration
+              if (audioBuffer.duration < 0.1) {
+                throw new Error('Audio too short (minimum 0.1 seconds required)');
+              }
+
               // Get audio data as Float32Array (mono channel)
-              const audioData = audioBuffer.getChannelData(0);
+              const sourceData = audioBuffer.getChannelData(0);
               
-              console.log("📈 Audio data for Whisper:", {
+              // Improved resampling to 16kHz for Whisper
+              const sourceRate = audioBuffer.sampleRate;
+              const targetRate = 16000;
+              let audioData;
+              
+              if (sourceRate !== targetRate) {
+                console.log(`Resampling from ${sourceRate}Hz to ${targetRate}Hz`);
+                const ratio = sourceRate / targetRate;
+                const newLength = Math.round(sourceData.length / ratio);
+                const resampled = new Float32Array(newLength);
+                
+                // Use linear interpolation for better quality
+                for (let i = 0; i < newLength; i++) {
+                  const sourceIndex = i * ratio;
+                  const index = Math.floor(sourceIndex);
+                  const fraction = sourceIndex - index;
+                  
+                  if (index + 1 < sourceData.length) {
+                    resampled[i] = sourceData[index] * (1 - fraction) + sourceData[index + 1] * fraction;
+                  } else {
+                    resampled[i] = sourceData[index] || 0;
+                  }
+                }
+                audioData = resampled;
+              } else {
+                audioData = new Float32Array(sourceData);
+              }
+              
+              // Enhanced audio preprocessing for better accuracy
+              audioData = preprocessAudioForWhisper(audioData);
+              
+              console.log("📈 Processed audio data for Whisper:", {
                 type: audioData.constructor.name,
                 length: audioData.length,
-                duration: (audioData.length / audioBuffer.sampleRate).toFixed(2) + 's',
+                duration: (audioData.length / targetRate).toFixed(2) + 's',
                 firstSamples: Array.from(audioData.slice(0, 5)),
-                maxAmplitude: Math.max(...audioData),
-                minAmplitude: Math.min(...audioData)
+                maxAmplitude: (() => {
+                  let max = 0;
+                  for (let i = 0; i < audioData.length; i++) {
+                    if (Math.abs(audioData[i]) > max) max = Math.abs(audioData[i]);
+                  }
+                  return max;
+                })(),
+                minAmplitude: (() => {
+                  let min = Infinity;
+                  for (let i = 0; i < audioData.length; i++) {
+                    if (audioData[i] < min) min = audioData[i];
+                  }
+                  return min;
+                })(),
+                rms: Math.sqrt(audioData.reduce((sum, val) => sum + val * val, 0) / audioData.length)
               });
 
               // Validate Whisper model before transcription
-              if (!whisperModel || typeof whisperModel.transcribe !== 'function') {
+              if (!whisperModel || !whisperModel.transcribe) {
                 throw new Error('Whisper model not properly initialized or missing transcribe method');
               }
 
-              console.log("🚀 Calling Whisper transcribe...");
-              const result = await whisperModel.transcribe(audioData);
+              console.log("🚀 Calling Whisper transcribe with model:", {
+                hasTranscribe: typeof whisperModel.transcribe === 'function',
+                hasCall: typeof whisperModel.call === 'function',
+                modelInfo: whisperModel.getModelInfo ? whisperModel.getModelInfo() : 'No model info available'
+              });
+              
+              // Add timeout for transcription
+              const transcriptionPromise = whisperModel.transcribe(audioData);
+              const timeoutPromise = new Promise((_, reject) => {
+                setTimeout(() => reject(new Error('Transcription timeout after 30 seconds')), 30000);
+              });
+              
+              const result = await Promise.race([transcriptionPromise, timeoutPromise]);
               
               console.log("📝 Whisper transcription result:", {
                 result,
@@ -451,21 +512,28 @@ export default function Chatbot() {
                 text: result?.text || result || 'No text found'
               });
 
-              const transcriptionText = result?.text || result || '';
+              let transcriptionText = '';
+              if (typeof result === 'string') {
+                transcriptionText = result.trim();
+              } else if (result && typeof result === 'object' && result.text) {
+                transcriptionText = result.text.trim();
+              } else {
+                console.warn("⚠️ Unexpected transcription result format:", result);
+                throw new Error('Invalid transcription result format');
+              }
               
-              if (!transcriptionText.trim()) {
-                console.warn("⚠️ Empty transcription result, falling back to browser STT");
-                fallbackToWebSpeech();
+              if (!transcriptionText) {
+                console.warn("⚠️ Empty transcription result from Whisper");
+                setMessages(prev => [...prev, { 
+                  type: 'system', 
+                  content: '🔇 No speech detected. Please speak clearly and try again.' 
+                }]);
                 return;
               }
 
               // Update UI with transcription
               setSpeechText(transcriptionText);
               setInput(transcriptionText);
-              setMessages(prev => [...prev, { 
-                type: 'system', 
-                content: `🎤 Whisper heard: "${transcriptionText}"` 
-              }]);
               
               console.log("✅ Whisper transcription successful:", transcriptionText);
               
@@ -482,11 +550,8 @@ export default function Chatbot() {
               
               setMessages(prev => [...prev, { 
                 type: 'system', 
-                content: '❌ Whisper transcription failed. Trying browser STT...' 
+                content: '❌ Whisper transcription failed. Please try again or check your microphone.' 
               }]);
-              
-              // Fallback to browser speech recognition
-              fallbackToWebSpeech();
             }
           
           // Stop all tracks
@@ -495,8 +560,8 @@ export default function Chatbot() {
           setIsRecording(false);
         };
         
-        // Store recorder reference for stopping
-        recognitionRef.current = mediaRecorder;
+        // Store Whisper recorder reference separately
+        whisperRecorderRef.current = mediaRecorder;
         mediaRecorder.start();
         
         // Auto-stop after 15 seconds for better transcription
@@ -515,104 +580,29 @@ export default function Chatbot() {
           type: 'system', 
           content: '❌ Microphone access failed. Please check permissions.' 
         }]);
-        // Fallback to browser STT
-        fallbackToWebSpeech();
       }
-    } else {
-      // Fallback to browser speech recognition
-      console.log('Using browser STT as fallback');
-      fallbackToWebSpeech();
-    }
-  };
-
-  const fallbackToWebSpeech = () => {
-    if (!speechSupported) {
-      console.warn('Speech recognition not supported');
-      setMessages(prev => [...prev, { 
-        type: 'system', 
-        content: '❌ Speech recognition not supported in this browser.' 
-      }]);
-      return;
-    }
-
-    try {
-      // Ensure recognition is properly initialized
-      if (!recognitionRef.current) {
-        console.error('Speech recognition not initialized');
-        setMessages(prev => [...prev, { 
-          type: 'system', 
-          content: '❌ Speech recognition not available.' 
-        }]);
-        return;
-      }
-      
-      // Check if recognition has start method
-      if (typeof recognitionRef.current.start !== 'function') {
-        console.error('Speech recognition start method not available');
-        setMessages(prev => [...prev, { 
-          type: 'system', 
-          content: '❌ Speech recognition start method not available.' 
-        }]);
-        return;
-      }
-      
-      // Check if already listening
-      if (isListening) {
-        console.log('Already listening, stopping first');
-        recognitionRef.current.stop();
-        setTimeout(() => {
-          recognitionRef.current.start();
-          setIsListening(true);
-          setIsRecording(true);
-        }, 100);
-      } else {
-        recognitionRef.current.start();
-        setIsListening(true);
-        setIsRecording(true);
-      }
-    } catch (error) {
-      console.error('Error starting speech recognition:', error);
-      setIsListening(false);
-      setIsRecording(false);
-      setMessages(prev => [...prev, { 
-        type: 'system', 
-        content: `❌ Speech recognition error: ${error.message}` 
-      }]);
     }
   };
 
   const stopVoiceInput = () => {
-    if (useWhisper && recognitionRef.current && recognitionRef.current.stop) {
+    if (whisperRecorderRef.current && whisperRecorderRef.current.state === 'recording') {
       // Stop Whisper recording
-      recognitionRef.current.stop();
-    } else if (recognitionRef.current && recognitionRef.current.stop) {
-      // Stop browser speech recognition
-      recognitionRef.current.stop();
+      try { whisperRecorderRef.current.stop(); } catch (_) {}
     }
     setIsListening(false);
     setIsRecording(false);
   };
 
   const handleVoiceInput = () => {
-    // Prioritize Whisper if available, otherwise use browser STT
-    if (useWhisper && whisperModel) {
-      if (isRecording) {
-        stopVoiceInput();
-      } else {
-        startVoiceInput();
-      }
-    } else if (speechSupported) {
-      if (isRecording) {
-        stopVoiceInput();
-      } else {
-        startVoiceInput();
-      }
+    if (isRecording) {
+      stopVoiceInput();
     } else {
-      console.warn('No voice input method available');
-      setMessages(prev => [...prev, { 
-        type: 'system', 
-        content: '❌ Voice input not available. Please check your microphone permissions or wait for models to load.' 
-      }]);
+      // Only use Whisper for voice input
+      if (whisperModel && whisperModel.transcribe) {
+        startVoiceInput();
+      } else {
+        console.warn('⚠️ Whisper model is not loaded yet. Please wait for it to initialize.');
+      }
     }
   };
 
@@ -716,13 +706,7 @@ export default function Chatbot() {
           onModelLoad={(model) => {
             console.log('Whisper model loaded successfully:', model);
             setWhisperModel(model);
-            setUseWhisper(true);
             setModelsLoading(prev => ({ ...prev, whisper: false }));
-            // Show success message
-            setMessages(prev => [...prev, { 
-              type: 'system', 
-              content: '🎤 Whisper STT model loaded! Voice input now uses advanced speech recognition.' 
-            }]);
           }}
           onTranscription={(text) => {
             console.log('Whisper transcription received:', text);
@@ -731,12 +715,11 @@ export default function Chatbot() {
           }}
           onError={(error) => {
             console.error('Whisper model error:', error);
-            setUseWhisper(false);
             setModelsLoading(prev => ({ ...prev, whisper: false }));
-            // Show fallback message
+            // Show error message
             setMessages(prev => [...prev, { 
               type: 'system', 
-              content: '⚠️ Whisper model failed to load. Using browser speech recognition as fallback.' 
+              content: '❌ Whisper model failed to load. Please refresh the page to try again.' 
             }]);
           }}
         />
@@ -750,9 +733,9 @@ export default function Chatbot() {
             <div className="model-status">
                 <span className={`status-dot ${!modelsLoading.phi ? (phiModel === 'fallback' ? 'fallback' : 'loaded') : 'loading'}`}></span>
                 <span className={`status-dot ${!modelsLoading.kokoro ? (kokoroModel === 'browser-tts' ? 'fallback' : 'loaded') : 'loading'}`}></span>
-                <span className={`status-dot ${!modelsLoading.whisper ? (useWhisper ? 'loaded' : (speechSupported ? 'fallback' : 'error')) : 'loading'}`}></span>
+                <span className={`status-dot ${!modelsLoading.whisper ? (whisperModel ? 'loaded' : 'error') : 'loading'}`}></span>
                 {modelsLoading.phi || modelsLoading.kokoro || modelsLoading.whisper ? 'Loading...' : 
-                  (phiModel === 'fallback' || kokoroModel === 'browser-tts' || (!speechSupported && !useWhisper) ? 'Fallback Mode' : 'Ready')}
+                  (phiModel === 'fallback' || kokoroModel === 'browser-tts' || !whisperModel ? 'Partial Mode' : 'Ready')}
               </div>
           </div>
         </div>
@@ -799,23 +782,23 @@ export default function Chatbot() {
             <div className="input-controls">
               <button
                 onClick={handleVoiceInput}
-                className={`voice-btn ${isRecording ? 'recording' : ''} ${(!speechSupported && !useWhisper) ? 'disabled' : ''} ${useWhisper ? 'whisper-enabled' : ''}`}
-                disabled={!speechSupported && !useWhisper}
+                className={`voice-btn ${isRecording ? 'recording' : ''} ${!whisperModel ? 'disabled' : ''} whisper-enabled`}
+                disabled={!whisperModel}
                 title={
                   isRecording 
-                    ? (useWhisper ? 'Stop Whisper recording' : 'Stop recording')
-                    : (useWhisper ? 'Start Whisper voice input' : 'Start voice input')
+                    ? 'Stop Whisper recording'
+                    : 'Start Whisper voice input'
                 }
               >
                 {isRecording ? (
                   <div className="recording-indicator">
                     <span className="pulse-dot"></span>
-                    {useWhisper ? '🎙️' : '🎤'}
+                    🎙️
                   </div>
                 ) : (
                   <div className="voice-icon">
-                    {useWhisper ? '🎙️' : '🎤'}
-                    {useWhisper && <span className="whisper-badge">W</span>}
+                    🎙️
+                    <span className="whisper-badge">W</span>
                   </div>
                 )}
               </button>
@@ -827,6 +810,17 @@ export default function Chatbot() {
                   className={`chat-input ${isListening ? 'listening' : ''}`}
                   rows="2"
                 />
+              <button 
+                onClick={() => {
+                  setInput('');
+                  setSpeechText('');
+                }}
+                className="clear-btn"
+                disabled={!input.trim() && !speechText.trim()}
+                title="Clear text"
+              >
+                🗑️
+              </button>
               <button 
                 onClick={handleSend}
                 className="send-btn"
